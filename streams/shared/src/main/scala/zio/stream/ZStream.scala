@@ -391,26 +391,64 @@ final class ZStream[-R, +E, +A] private (val channel: ZChannel[R, Any, Any, Any,
    *   Prefer capacities that are powers of 2 for better performance.
    */
   def buffer(capacity: => Int)(implicit trace: Trace): ZStream[R, E, A] = {
-    val queue = self.toQueueOfElements(capacity)
-    new ZStream(
-      ZChannel.unwrapScoped[R] {
-        queue.map { queue =>
-          lazy val process: ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit] =
-            ZChannel.fromZIO {
-              queue.take
-            }.flatMap { (exit: Exit[Option[E], A]) =>
-              exit.foldExit(
-                Cause
-                  .flipCauseOption(_)
-                  .fold[ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit]](ZChannel.unit)(ZChannel.refailCause),
-                value => ZChannel.write(Chunk.single(value)) *> process
-              )
-            }
+    val c = capacity
+    if (c <= 1) {
+      // For capacity <= 1, use a Handoff to get true synchronous semantics.
+      // A bounded queue of size 1 would allow the producer to race ahead by one
+      // extra element (one in the queue + one being computed), resulting in
+      // buffer(1) effectively buffering 2.
+      new ZStream(
+        ZChannel.unwrapScoped[R] {
+          ZIO.succeed(Handoff.make[Exit[Option[E], A]]).flatten.map { handoff =>
+            lazy val process: ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit] =
+              ZChannel.fromZIO {
+                handoff.take
+              }.flatMap { (exit: Exit[Option[E], A]) =>
+                exit.foldExit(
+                  Cause
+                    .flipCauseOption(_)
+                    .fold[ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit]](ZChannel.unit)(ZChannel.refailCause),
+                  value => ZChannel.write(Chunk.single(value)) *> process
+                )
+              }
 
-          process
+            lazy val writer: ZChannel[R, E, Chunk[A], Any, Nothing, Nothing, Any] =
+              ZChannel.readWithCause[R, E, Chunk[A], Any, Nothing, Nothing, Any](
+                in => ZChannel.fromZIO(ZIO.foreachDiscard(in)(a => handoff.offer(Exit.succeed(a)))) *> writer,
+                err => ZChannel.fromZIO(handoff.offer(Exit.failCause(err.map(Some(_))))),
+                _ => ZChannel.fromZIO(handoff.offer(Exit.fail(None)))
+              )
+
+            val bg = (self.channel >>> writer).drain.runScoped.unit.forkScoped
+
+            ZChannel.fromZIO(bg) *> process
+          }
         }
-      }
-    )
+      )
+    } else {
+      // For capacity > 1, use a queue of size (capacity - 1) to account for
+      // the element the producer computes ahead while the queue is full.
+      val queue = self.toQueueOfElements(c - 1)
+      new ZStream(
+        ZChannel.unwrapScoped[R] {
+          queue.map { queue =>
+            lazy val process: ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit] =
+              ZChannel.fromZIO {
+                queue.take
+              }.flatMap { (exit: Exit[Option[E], A]) =>
+                exit.foldExit(
+                  Cause
+                    .flipCauseOption(_)
+                    .fold[ZChannel[Any, Any, Any, Any, E, Chunk[A], Unit]](ZChannel.unit)(ZChannel.refailCause),
+                  value => ZChannel.write(Chunk.single(value)) *> process
+                )
+              }
+
+            process
+          }
+        }
+      )
+    }
   }
 
   /**
